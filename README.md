@@ -9,7 +9,7 @@ ServerInit 是一个面向新 Debian、Ubuntu 和 Fedora 服务器的初始化�
 在新服务器上执行：
 
 ```bash
-git clone <your-repo-url> ServerInit
+git clone https://github.com/Cae1anSou/ServerInit.git
 cd ServerInit
 bash scripts/server-init.sh
 ```
