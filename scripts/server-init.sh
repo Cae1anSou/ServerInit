@@ -15,6 +15,8 @@ APT_RETRIES="${SERVER_INIT_APT_RETRIES:-3}"
 APT_TIMEOUT="${SERVER_INIT_APT_TIMEOUT:-30}"
 DNF_RETRIES="${SERVER_INIT_DNF_RETRIES:-3}"
 DNF_TIMEOUT="${SERVER_INIT_DNF_TIMEOUT:-30}"
+CURL_RETRIES="${SERVER_INIT_CURL_RETRIES:-5}"
+CURL_TIMEOUT="${SERVER_INIT_CURL_TIMEOUT:-30}"
 CLEANUP_PATHS=()
 
 cleanup() {
@@ -148,10 +150,17 @@ detect_target_user() {
   [[ -n "$TARGET_HOME" && -d "$TARGET_HOME" ]] || die "Home directory not found for $TARGET_USER"
 }
 
+curl_fetch() {
+  curl --retry "$CURL_RETRIES" --retry-delay 2 --retry-all-errors --connect-timeout "$CURL_TIMEOUT" "$@"
+}
+
 run_as_user() {
   local command="$1"
   local wrapped
   wrapped="cd \"\$HOME\" || exit 1
+curl_fetch() {
+  curl --retry '$CURL_RETRIES' --retry-delay 2 --retry-all-errors --connect-timeout '$CURL_TIMEOUT' \"\$@\"
+}
 $command"
   if [[ "$TARGET_USER" == "$(id -un)" ]]; then
     (cd / && HOME="$TARGET_HOME" bash -lc "$wrapped")
@@ -430,7 +439,8 @@ install_shell() {
     set -e
     export ZSH="$HOME/.oh-my-zsh"
     if [[ ! -d "$ZSH" ]]; then
-      RUNZSH=no CHSH=no KEEP_ZSHRC=yes sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended
+      install_script="$(curl_fetch -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"
+      RUNZSH=no CHSH=no KEEP_ZSHRC=yes sh -c "$install_script" "" --unattended
     fi
   '
 
@@ -459,7 +469,7 @@ install_node() {
   pkg_install ca-certificates curl git
 
   local nvm_url nvm_version
-  nvm_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/nvm-sh/nvm/releases/latest)"
+  nvm_url="$(curl_fetch -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/nvm-sh/nvm/releases/latest)"
   nvm_version="${nvm_url##*/}"
   [[ "$nvm_version" == v* ]] || die "Could not resolve latest nvm version (got: $nvm_version)"
 
@@ -467,9 +477,14 @@ install_node() {
   run_as_user "
     set -e
     export NVM_DIR=\"\$HOME/.nvm\"
-    mkdir -p \"\$NVM_DIR\"
     if [[ ! -s \"\$NVM_DIR/nvm.sh\" ]]; then
-      PROFILE=/dev/null bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/$nvm_version/install.sh)\"
+      if install_script=\"\$(curl_fetch -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/$nvm_version/install.sh)\"; then
+        mkdir -p \"\$NVM_DIR\"
+        PROFILE=/dev/null bash -c \"\$install_script\"
+      else
+        rm -rf \"\$NVM_DIR\"
+        git clone --depth=1 --branch '$nvm_version' https://github.com/nvm-sh/nvm.git \"\$NVM_DIR\"
+      fi
     fi
     source \"\$NVM_DIR/nvm.sh\"
     nvm install --lts
@@ -503,7 +518,8 @@ install_python_uv() {
     set -e
     export PATH="$HOME/.local/bin:$PATH"
     if ! command -v uv >/dev/null 2>&1; then
-      curl -LsSf https://astral.sh/uv/install.sh | sh
+      install_script="$(curl_fetch -LsSf https://astral.sh/uv/install.sh)"
+      printf "%s\n" "$install_script" | sh
     else
       uv self update || true
     fi
@@ -555,7 +571,7 @@ install_go() {
 
   local arch metadata version filename sha tmp current go_bin
   arch="$(go_arch)"
-  metadata="$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all')"
+  metadata="$(curl_fetch -fsSL 'https://go.dev/dl/?mode=json&include=all')"
 
   filename=""
   sha=""
@@ -598,7 +614,7 @@ install_go() {
     log "Installing Go $version"
     tmp="$(mktemp -d)"
     register_cleanup "$tmp"
-    curl -fsSL "https://go.dev/dl/$filename" -o "$tmp/$filename"
+    curl_fetch -fsSL "https://go.dev/dl/$filename" -o "$tmp/$filename"
     printf '%s  %s\n' "$sha" "$tmp/$filename" | sha256sum -c -
     as_root rm -rf /usr/local/go
     as_root tar -C /usr/local -xzf "$tmp/$filename"
@@ -626,7 +642,8 @@ install_rust() {
   run_as_user '
     set -e
     if [[ ! -x "$HOME/.cargo/bin/rustup" ]]; then
-      curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile default
+      install_script="$(curl_fetch --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs)"
+      printf "%s\n" "$install_script" | sh -s -- -y --profile default
     fi
     source "$HOME/.cargo/env"
     rustup default stable
@@ -646,7 +663,7 @@ install_docker() {
 
       log "Configuring Docker apt repository"
       as_root install -m 0755 -d /etc/apt/keyrings
-      curl -fsSL "https://download.docker.com/linux/$DISTRO_ID/gpg" | as_root gpg --batch --yes --dearmor -o "$keyring"
+      curl_fetch -fsSL "https://download.docker.com/linux/$DISTRO_ID/gpg" | as_root gpg --batch --yes --dearmor -o "$keyring"
       as_root chmod a+r "$keyring"
       echo "deb [arch=$arch signed-by=$keyring] https://download.docker.com/linux/$DISTRO_ID $DISTRO_CODENAME stable" | as_root tee "$repo" >/dev/null
       ;;
@@ -659,7 +676,7 @@ install_docker() {
       register_cleanup "$tmp"
 
       log "Configuring Docker dnf repository"
-      curl -fsSL "https://download.docker.com/linux/fedora/docker-ce.repo" -o "$tmp"
+      curl_fetch -fsSL "https://download.docker.com/linux/fedora/docker-ce.repo" -o "$tmp"
       as_root install -d -m 0755 /etc/yum.repos.d
       as_root install -m 0644 "$tmp" "$repo"
       rm -f "$tmp"
