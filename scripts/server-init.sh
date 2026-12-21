@@ -490,8 +490,12 @@ install_node() {
     nvm install --lts
     nvm alias default 'lts/*'
     nvm use default
-    corepack enable
-    corepack prepare pnpm@latest --activate
+    if command -v corepack >/dev/null 2>&1; then
+      corepack enable
+      corepack prepare pnpm@latest --activate
+    else
+      npm install -g pnpm@latest
+    fi
   "
 
   if ! module_enabled shell; then
