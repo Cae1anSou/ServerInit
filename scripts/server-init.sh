@@ -15,6 +15,18 @@ APT_RETRIES="${SERVER_INIT_APT_RETRIES:-3}"
 APT_TIMEOUT="${SERVER_INIT_APT_TIMEOUT:-30}"
 DNF_RETRIES="${SERVER_INIT_DNF_RETRIES:-3}"
 DNF_TIMEOUT="${SERVER_INIT_DNF_TIMEOUT:-30}"
+CLEANUP_PATHS=()
+
+cleanup() {
+  if [[ ${#CLEANUP_PATHS[@]} -gt 0 ]]; then
+    rm -rf "${CLEANUP_PATHS[@]}"
+  fi
+}
+trap cleanup EXIT
+
+register_cleanup() {
+  CLEANUP_PATHS+=("$1")
+}
 
 log() {
   printf '\033[1;34m[server-init]\033[0m %s\n' "$*"
@@ -84,6 +96,12 @@ parse_args() {
   done
 }
 
+require_root_or_sudo() {
+  if [[ $EUID -ne 0 ]] && ! command -v sudo >/dev/null 2>&1; then
+    die "sudo is required when not running as root"
+  fi
+}
+
 as_root() {
   if [[ $EUID -eq 0 ]]; then
     "$@"
@@ -132,12 +150,15 @@ detect_target_user() {
 
 run_as_user() {
   local command="$1"
+  local wrapped
+  wrapped="cd \"\$HOME\" || exit 1
+$command"
   if [[ "$TARGET_USER" == "$(id -un)" ]]; then
-    HOME="$TARGET_HOME" bash -lc "$command"
+    (cd / && HOME="$TARGET_HOME" bash -lc "$wrapped")
   elif [[ $EUID -eq 0 ]]; then
-    env HOME="$TARGET_HOME" USER="$TARGET_USER" LOGNAME="$TARGET_USER" runuser -u "$TARGET_USER" -- bash -lc "$command"
+    (cd / && env HOME="$TARGET_HOME" USER="$TARGET_USER" LOGNAME="$TARGET_USER" runuser -u "$TARGET_USER" -- bash -lc "$wrapped")
   else
-    sudo -H -u "$TARGET_USER" env HOME="$TARGET_HOME" USER="$TARGET_USER" LOGNAME="$TARGET_USER" bash -lc "$command"
+    (cd / && sudo -H -u "$TARGET_USER" env HOME="$TARGET_HOME" USER="$TARGET_USER" LOGNAME="$TARGET_USER" bash -lc "$wrapped")
   fi
 }
 
@@ -157,7 +178,6 @@ detect_distro() {
     ubuntu|debian)
       PKG_MANAGER="apt"
       [[ -n "$DISTRO_CODENAME" ]] || die "Could not detect distro codename"
-      JAVA_PACKAGE="${JAVA_PACKAGE:-openjdk-21-jdk}"
       ;;
     fedora)
       PKG_MANAGER="dnf"
@@ -225,15 +245,18 @@ write_user_file() {
   local dir tmp
   dir="$(dirname "$path")"
   tmp="$(mktemp)"
+  register_cleanup "$tmp"
   cat > "$tmp"
-  as_root install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$dir"
+  if ! as_root test -d "$dir"; then
+    as_root install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$dir"
+  fi
   as_root install -m 0644 -o "$TARGET_USER" -g "$TARGET_GROUP" "$tmp" "$path"
   rm -f "$tmp"
 }
 
 backup_user_file() {
   local path="$1"
-  [[ -f "$path" || -L "$path" ]] || return 0
+  as_root test -f "$path" -o -L "$path" || return 0
   local backup
   backup="${path}.server-init.bak.$(date +%Y%m%d%H%M%S)"
   log "Backing up $path to $backup"
@@ -245,12 +268,15 @@ append_user_file_once() {
   local path="$1"
   local marker="$2"
   local tmp
-  if [[ -f "$path" ]] && grep -qF "$marker" "$path"; then
+  if as_root test -f "$path" && as_root grep -qF "$marker" "$path"; then
     return 0
   fi
 
   tmp="$(mktemp)"
-  [[ -f "$path" ]] && cat "$path" > "$tmp"
+  register_cleanup "$tmp"
+  if as_root test -f "$path"; then
+    as_root cat "$path" > "$tmp"
+  fi
   cat >> "$tmp"
   backup_user_file "$path"
   as_root install -m 0644 -o "$TARGET_USER" -g "$TARGET_GROUP" "$tmp" "$path"
@@ -271,7 +297,6 @@ install_base() {
         wget \
         build-essential \
         pkg-config \
-        software-properties-common \
         apt-transport-https
       ;;
     dnf)
@@ -318,13 +343,25 @@ export ZSH="${ZSH:-$HOME/.oh-my-zsh}"
 ZSH_THEME="powerlevel10k/powerlevel10k"
 plugins=(git z sudo zsh-completions fzf-tab zsh-autosuggestions zsh-syntax-highlighting)
 
+if [[ -d "${ZSH_CUSTOM:-$ZSH/custom}/plugins/zsh-completions/src" ]]; then
+  fpath=("${ZSH_CUSTOM:-$ZSH/custom}/plugins/zsh-completions/src" $fpath)
+fi
+
 [[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
 
 export NVM_DIR="$HOME/.nvm"
 [[ -s "$NVM_DIR/nvm.sh" ]] && source "$NVM_DIR/nvm.sh"
-[[ -s "$NVM_DIR/bash_completion" ]] && source "$NVM_DIR/bash_completion"
 
 export PATH="$HOME/.local/bin:/usr/local/go/bin:$HOME/go/bin:$PATH"
+
+if [[ -s "$ZSH/oh-my-zsh.sh" ]]; then
+  source "$ZSH/oh-my-zsh.sh"
+fi
+
+if [[ -s "$NVM_DIR/bash_completion" ]]; then
+  autoload -Uz bashcompinit && bashcompinit
+  source "$NVM_DIR/bash_completion"
+fi
 
 if command -v uv >/dev/null 2>&1; then
   eval "$(uv generate-shell-completion zsh)"
@@ -334,14 +371,12 @@ if command -v pnpm >/dev/null 2>&1; then
   eval "$(pnpm completion zsh 2>/dev/null || true)"
 fi
 
-if [[ -s "$ZSH/oh-my-zsh.sh" ]]; then
-  source "$ZSH/oh-my-zsh.sh"
-fi
-
 [[ -f "$HOME/.p10k.zsh" ]] && source "$HOME/.p10k.zsh"
 ZSHRC
 
-  write_user_file "$TARGET_HOME/.p10k.zsh" <<'P10K'
+  if ! as_root test -f "$TARGET_HOME/.p10k.zsh" || [[ "$REPLACE_ZSHRC" == "1" ]]; then
+    backup_user_file "$TARGET_HOME/.p10k.zsh"
+    write_user_file "$TARGET_HOME/.p10k.zsh" <<'P10K'
 # Managed by ServerInit. Run `p10k configure` later if you want a fully customized prompt.
 typeset -g POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD=true
 typeset -g POWERLEVEL9K_INSTANT_PROMPT=quiet
@@ -355,17 +390,20 @@ typeset -g POWERLEVEL9K_VCS_CLEAN_FOREGROUND=2
 typeset -g POWERLEVEL9K_VCS_MODIFIED_FOREGROUND=3
 typeset -g POWERLEVEL9K_COMMAND_EXECUTION_TIME_THRESHOLD=3
 P10K
+  fi
 }
 
 configure_zshrc() {
   local zshrc="$TARGET_HOME/.zshrc"
   local marker="# >>> SERVER-INIT >>>"
 
-  if [[ ! -f "$zshrc" || "$REPLACE_ZSHRC" == "1" ]]; then
+  if ! as_root test -f "$zshrc" || [[ "$REPLACE_ZSHRC" == "1" ]]; then
     backup_user_file "$zshrc"
     write_user_file "$zshrc" <<'ZSHRC'
 # ~/.zshrc managed by ServerInit.
+# >>> SERVER-INIT >>>
 [[ -f "$HOME/.server-init.zsh" ]] && source "$HOME/.server-init.zsh"
+# <<< SERVER-INIT <<<
 
 # Put personal aliases and shell customizations below this line.
 ZSHRC
@@ -381,7 +419,10 @@ ZSHRC
 }
 
 install_shell() {
-  pkg_install zsh fzf git curl ca-certificates
+  case "$PKG_MANAGER" in
+    apt) pkg_install zsh fzf git curl ca-certificates ;;
+    dnf) pkg_install zsh fzf git curl ca-certificates shadow-utils ;;
+  esac
 
   log "Installing Oh My Zsh for $TARGET_USER"
   # shellcheck disable=SC2016
@@ -410,16 +451,17 @@ install_shell() {
       echo "$zsh_path" | as_root tee -a /etc/shells >/dev/null
     fi
     log "Changing default shell for $TARGET_USER to $zsh_path"
-    as_root chsh -s "$zsh_path" "$TARGET_USER"
+    as_root usermod -s "$zsh_path" "$TARGET_USER"
   fi
 }
 
 install_node() {
-  pkg_install ca-certificates curl git jq
+  pkg_install ca-certificates curl git
 
-  local nvm_version
-  nvm_version="$(curl -fsSL https://api.github.com/repos/nvm-sh/nvm/releases/latest | jq -r '.tag_name')"
-  [[ "$nvm_version" == v* ]] || die "Could not resolve latest nvm version"
+  local nvm_url nvm_version
+  nvm_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/nvm-sh/nvm/releases/latest)"
+  nvm_version="${nvm_url##*/}"
+  [[ "$nvm_version" == v* ]] || die "Could not resolve latest nvm version (got: $nvm_version)"
 
   log "Installing Node.js LTS with nvm $nvm_version for $TARGET_USER"
   run_as_user "
@@ -436,6 +478,17 @@ install_node() {
     corepack enable
     corepack prepare pnpm@latest --activate
   "
+
+  if ! module_enabled shell; then
+    append_user_file_once "$TARGET_HOME/.bashrc" "# >>> SERVER-INIT-NVM >>>" <<'BASHRC'
+
+# >>> SERVER-INIT-NVM >>>
+export NVM_DIR="$HOME/.nvm"
+[[ -s "$NVM_DIR/nvm.sh" ]] && source "$NVM_DIR/nvm.sh"
+[[ -s "$NVM_DIR/bash_completion" ]] && source "$NVM_DIR/bash_completion"
+# <<< SERVER-INIT-NVM <<<
+BASHRC
+  fi
 }
 
 install_python_uv() {
@@ -467,6 +520,15 @@ install_python_uv() {
 }
 
 install_java() {
+  if [[ -z "$JAVA_PACKAGE" && "$PKG_MANAGER" == "apt" ]]; then
+    apt_update_once
+    if apt-cache show openjdk-21-jdk >/dev/null 2>&1; then
+      JAVA_PACKAGE="openjdk-21-jdk"
+    else
+      warn "openjdk-21-jdk is not available in apt repositories; falling back to default-jdk"
+      JAVA_PACKAGE="default-jdk"
+    fi
+  fi
   pkg_install "$JAVA_PACKAGE"
 }
 
@@ -491,10 +553,12 @@ docker_apt_arch() {
 install_go() {
   pkg_install curl jq tar
 
-  local arch metadata version filename sha tmp current
+  local arch metadata version filename sha tmp current go_bin
   arch="$(go_arch)"
   metadata="$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all')"
 
+  filename=""
+  sha=""
   if [[ -n "$GO_VERSION" ]]; then
     version="$GO_VERSION"
     [[ "$version" == go* ]] || version="go$version"
@@ -502,33 +566,53 @@ install_go() {
       .[] | select(.version == $version) | .files[]
       | select(.os == "linux" and .arch == $arch and .kind == "archive")
       | "\(.filename) \(.sha256)"
-    ' <<< "$metadata" | head -n 1)
+    ' <<< "$metadata" | head -n 1) || true
   else
     read -r filename sha < <(jq -r --arg arch "$arch" '
       .[] | select(.stable == true) | .files[]
       | select(.os == "linux" and .arch == $arch and .kind == "archive")
       | "\(.filename) \(.sha256)"
-    ' <<< "$metadata" | head -n 1)
+    ' <<< "$metadata" | head -n 1) || true
     version="${filename%%.linux-*}"
   fi
 
   [[ -n "${filename:-}" && -n "${sha:-}" ]] || die "Could not resolve Go archive for linux/$arch"
 
-  if command -v go >/dev/null 2>&1; then
-    current="$(go version | awk '{print $3}')"
+  go_bin=""
+  if [[ -x /usr/local/go/bin/go ]]; then
+    go_bin="/usr/local/go/bin/go"
+  elif command -v go >/dev/null 2>&1; then
+    go_bin="$(command -v go)"
+  fi
+
+  if [[ -n "$go_bin" ]]; then
+    current="$("$go_bin" version | awk '{print $3}')"
     if [[ "$current" == "$version" ]]; then
       log "Go $version is already installed"
-      return
+    else
+      go_bin=""
     fi
   fi
 
-  log "Installing Go $version"
-  tmp="$(mktemp -d)"
-  curl -fsSL "https://go.dev/dl/$filename" -o "$tmp/$filename"
-  printf '%s  %s\n' "$sha" "$tmp/$filename" | sha256sum -c -
-  as_root rm -rf /usr/local/go
-  as_root tar -C /usr/local -xzf "$tmp/$filename"
-  rm -rf "$tmp"
+  if [[ -z "$go_bin" ]]; then
+    log "Installing Go $version"
+    tmp="$(mktemp -d)"
+    register_cleanup "$tmp"
+    curl -fsSL "https://go.dev/dl/$filename" -o "$tmp/$filename"
+    printf '%s  %s\n' "$sha" "$tmp/$filename" | sha256sum -c -
+    as_root rm -rf /usr/local/go
+    as_root tar -C /usr/local -xzf "$tmp/$filename"
+    rm -rf "$tmp"
+  fi
+
+  tmp="$(mktemp)"
+  register_cleanup "$tmp"
+  cat > "$tmp" <<'GOPROFILE'
+export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"
+GOPROFILE
+  as_root install -d -m 0755 /etc/profile.d
+  as_root install -m 0644 "$tmp" /etc/profile.d/server-init-go.sh
+  rm -f "$tmp"
 }
 
 install_rust() {
@@ -567,11 +651,12 @@ install_docker() {
       echo "deb [arch=$arch signed-by=$keyring] https://download.docker.com/linux/$DISTRO_ID $DISTRO_CODENAME stable" | as_root tee "$repo" >/dev/null
       ;;
     dnf)
-      pkg_install ca-certificates curl dnf-plugins-core
+      pkg_install ca-certificates curl dnf-plugins-core shadow-utils
 
       local repo="/etc/yum.repos.d/docker-ce.repo"
       local tmp
       tmp="$(mktemp)"
+      register_cleanup "$tmp"
 
       log "Configuring Docker dnf repository"
       curl -fsSL "https://download.docker.com/linux/fedora/docker-ce.repo" -o "$tmp"
@@ -584,8 +669,10 @@ install_docker() {
   PKG_CACHE_READY=0
   pkg_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 
-  if command -v systemctl >/dev/null 2>&1; then
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     as_root systemctl enable --now docker
+  else
+    warn "systemd is not running; skipping enabling/starting docker service"
   fi
 
   log "Adding $TARGET_USER to docker group"
@@ -595,6 +682,7 @@ install_docker() {
 main() {
   parse_args "$@"
   validate_modules
+  require_root_or_sudo
   detect_target_user
   detect_distro
 
