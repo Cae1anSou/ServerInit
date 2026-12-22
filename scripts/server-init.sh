@@ -437,9 +437,23 @@ install_shell() {
   run_as_user '
     set -e
     export ZSH="$HOME/.oh-my-zsh"
-    if [[ ! -d "$ZSH" ]]; then
-      install_script="$(curl_fetch -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"
-      RUNZSH=no CHSH=no KEEP_ZSHRC=yes sh -c "$install_script" "" --unattended
+    if [[ ! -s "$ZSH/oh-my-zsh.sh" ]]; then
+      tmp_custom=""
+      if [[ -d "$ZSH/custom" ]]; then
+        tmp_custom="$(mktemp -d)"
+        mv "$ZSH/custom" "$tmp_custom/custom"
+      fi
+      rm -rf "$ZSH"
+      if install_script="$(curl_fetch -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"; then
+        RUNZSH=no CHSH=no KEEP_ZSHRC=yes sh -c "$install_script" "" --unattended
+      else
+        git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git "$ZSH"
+      fi
+      if [[ -n "$tmp_custom" && -d "$tmp_custom/custom" ]]; then
+        mkdir -p "$ZSH/custom"
+        cp -a "$tmp_custom/custom/." "$ZSH/custom/"
+        rm -rf "$tmp_custom"
+      fi
     fi
   '
 
