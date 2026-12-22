@@ -468,12 +468,16 @@ install_shell() {
 install_node() {
   pkg_install ca-certificates curl git
 
-  local nvm_url nvm_version
-  nvm_url="$(curl_fetch -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/nvm-sh/nvm/releases/latest)"
-  nvm_version="${nvm_url##*/}"
-  [[ "$nvm_version" == v* ]] || die "Could not resolve latest nvm version (got: $nvm_version)"
+  local nvm_url nvm_version=""
+  if ! as_root test -s "$TARGET_HOME/.nvm/nvm.sh"; then
+    nvm_url="$(curl_fetch -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/nvm-sh/nvm/releases/latest)"
+    nvm_version="${nvm_url##*/}"
+    [[ "$nvm_version" == v* ]] || die "Could not resolve latest nvm version (got: $nvm_version)"
+    log "Installing Node.js LTS with nvm $nvm_version for $TARGET_USER"
+  else
+    log "Installing Node.js LTS with existing nvm for $TARGET_USER"
+  fi
 
-  log "Installing Node.js LTS with nvm $nvm_version for $TARGET_USER"
   run_as_user "
     set -e
     export NVM_DIR=\"\$HOME/.nvm\"
