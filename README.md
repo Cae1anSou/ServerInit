@@ -69,7 +69,7 @@ SERVER_INIT_DNF_RETRIES=3
 SERVER_INIT_DNF_TIMEOUT=30
 ```
 
-`SERVER_INIT_GO_VERSION` 留空时会从 Go 官方下载接口解析最新稳定版。`SERVER_INIT_PYTHON_VERSION` 默认为 `system`，表示安装系统包里的 Python 基础组件，同时安装 `uv`；如果设置为 `3.13` 这类具体版本，脚本会额外用 `uv python install` 安装对应版本。`SERVER_INIT_JAVA_PACKAGE` 不设置时会按发行版选择默认 JDK：Debian/Ubuntu 优先使用 `openjdk-21-jdk`（若源中不可用则回退到 `default-jdk`），Fedora 使用 `java-21-openjdk-devel`。
+`SERVER_INIT_GO_VERSION` 留空时会从 Go 官方下载接口解析最新稳定版。`SERVER_INIT_PYTHON_VERSION` 默认为 `system`，表示安装系统包里的 Python 基础组件，同时安装 `uv`；如果设置为 `3.13` 这类具体版本，脚本会额外用 `uv python install` 安装对应版本。`SERVER_INIT_JAVA_PACKAGE` 不设置时会按发行版选择默认 JDK：Debian/Ubuntu 优先使用 `openjdk-21-jdk`（若源中不可用则回退到 `default-jdk`），Fedora 依次探测 `java-21-openjdk-devel`、`java-25-openjdk-devel`、`java-latest-openjdk-devel`。
 
 ## Zsh 配置
 

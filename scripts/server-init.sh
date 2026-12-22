@@ -190,7 +190,6 @@ detect_distro() {
       ;;
     fedora)
       PKG_MANAGER="dnf"
-      JAVA_PACKAGE="${JAVA_PACKAGE:-java-21-openjdk-devel}"
       ;;
     *)
       die "Only Debian/Ubuntu/Fedora are supported for now. Detected: $DISTRO_PRETTY. TODO: add more distro support."
@@ -544,14 +543,29 @@ install_python_uv() {
 }
 
 install_java() {
-  if [[ -z "$JAVA_PACKAGE" && "$PKG_MANAGER" == "apt" ]]; then
-    apt_update_once
-    if apt-cache show openjdk-21-jdk >/dev/null 2>&1; then
-      JAVA_PACKAGE="openjdk-21-jdk"
-    else
-      warn "openjdk-21-jdk is not available in apt repositories; falling back to default-jdk"
-      JAVA_PACKAGE="default-jdk"
-    fi
+  if [[ -z "$JAVA_PACKAGE" ]]; then
+    case "$PKG_MANAGER" in
+      apt)
+        apt_update_once
+        if apt-cache show openjdk-21-jdk >/dev/null 2>&1; then
+          JAVA_PACKAGE="openjdk-21-jdk"
+        else
+          warn "openjdk-21-jdk is not available in apt repositories; falling back to default-jdk"
+          JAVA_PACKAGE="default-jdk"
+        fi
+        ;;
+      dnf)
+        dnf_makecache_once
+        local candidate
+        for candidate in java-21-openjdk-devel java-25-openjdk-devel java-latest-openjdk-devel; do
+          if as_root dnf list "$candidate" >/dev/null 2>&1; then
+            JAVA_PACKAGE="$candidate"
+            break
+          fi
+        done
+        [[ -n "$JAVA_PACKAGE" ]] || die "Could not find an available OpenJDK devel package in dnf repositories"
+        ;;
+    esac
   fi
   pkg_install "$JAVA_PACKAGE"
 }
